@@ -249,7 +249,12 @@ static bool effects(lineNode *line, unsigned *reads, unsigned *writes)
     return true;
   }
   if (!strcmp(op, "rsr")) {
-    *reads = RB | RX | RY | RZ | RS; return true;
+    *reads = RX | RY | RZ | RS;
+    /* Only a typed void return can discard B at the ABI boundary. */
+    if (!line->ic || line->ic->op != ENDFUNCTION || !IS_SYMOP(line->ic->left) ||
+        !IS_FUNC(operandType(line->ic->left)) || !IS_VOID(operandType(line->ic->left)->next))
+      *reads |= RB;
+    return true;
   }
   if (!strcmp(op, "nop")) return true;
   return false;

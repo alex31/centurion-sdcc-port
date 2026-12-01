@@ -384,6 +384,15 @@ replace restart {
     add %2,%1
 } if same(%1 'x' 'y' 'z'), same(%2 'a' 'x' 'y' 'z'), notUsed('b')
 
+// A commutative word operation can write the accumulator in its allocated
+// register. The transfer used to set N/Z from the same result.
+replace restart {
+    %1 %2,b
+    xfr b,%2
+} by {
+    %1 b,%2
+} if same(%1 'add' 'and' 'ori' 'ore'), same(%2 'x' 'y' 'z'), notUsed('b')
+
 // SAB leaves the left operand in A and the difference in B. Use the
 // original index register if the load can leave it in place and A is dead.
 replace restart {

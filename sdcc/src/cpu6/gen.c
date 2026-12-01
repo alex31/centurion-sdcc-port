@@ -82,6 +82,7 @@ static bool register_call (iCode *ic)
   return false;
 }
 extern int cpu6_no_byte_arithmetic;
+extern int cpu6_no_loop_strength;
 static cpu6_slot *slots;
 static unsigned nslots, capacity;
 static int frame, saved, pushed;
@@ -806,6 +807,16 @@ static void load_long_pair (operand *op)
   b_cached = NULL;
 }
 
+/* Equally promoted bytes have equal integer values iff their low bytes
+   match. This does not hold for mixed signed and unsigned operands. */
+static bool byte_equality (iCode *ic)
+{
+  return !cpu6_no_byte_arithmetic && (ic->op == EQ_OP || ic->op == NE_OP) &&
+    width (ic->left) == 1 && width (ic->right) == 1 &&
+    IS_INTEGRAL (operandType (ic->left)) && IS_INTEGRAL (operandType (ic->right)) &&
+    unsigned_op (ic->left) == unsigned_op (ic->right);
+}
+
 /* A single-use temporary consumed first by the next instruction can remain
    in B. Other temporaries still have a physical home for later reloads. */
 static bool consumed_next (operand *op)
@@ -825,6 +836,7 @@ static bool consumed_next (operand *op)
       IS_SYMOP (next->right) && OP_SYMBOL (next->right) == OP_SYMBOL (op) &&
       next->left &&
       !IS_ARRAY (operandType (next->left)) && !IS_FUNC (operandType (next->left))) {
+    if (byte_equality (next)) return true;
     if (width (op) == 2 && width (next->left) == 2) {
       switch (next->op) {
         case '+': case '-': case '*': case '/': case '%': case BITWISEAND: case '|': case '^':
@@ -1188,6 +1200,17 @@ static void compare (iCode *ic)
   const char *name = compare_name (ic->op);
   const char *suffix = (ic->op == EQ_OP || ic->op == NE_OP || !unsign) ? "" : "u";
   iCode *branch = comparison_branch (ic);
+  if (byte_equality (ic)) {
+    load_low_byte (ic->left, 'a');
+    load_low_byte (ic->right, 'b');
+    emit ("\tsubb al,bl\n");
+    if (branch) jump_condition (ic->op, unsign, branch, false);
+    else {
+      emit ("\tjsr __cc%s\n", name);
+      store (ic->result);
+    }
+    return;
+  }
   if (size == 8) {
     /* Snapshot both operands before comparing so volatile reads cover all
        four words even when the most significant words already differ. */
@@ -2578,6 +2601,64 @@ static void generate_builtin (iCode *send)
   current_ic = send;
 }
 
+static bool unit_update (iCode *ic, int op, operand *value)
+{
+  return ic->op == op && isOperandEqual (ic->result, value) && isOperandEqual (ic->left, value) &&
+    IS_VALOP (ic->right) && operandLitValue (ic->right) == 1;
+}
+
+static bool byte_copy_pointer (operand *op)
+{
+  if (!IS_ITEMP (op) || OP_SYMBOL (op)->addrtaken) return false;
+  sym_link *type = operandType (op);
+  return IS_GENPTR (type) && IS_CHAR (type->next) && !isVolatile (type->next) &&
+    !isAtomic (type->next) && !SPEC_ADDRSPACE (type->next);
+}
+
+/* A guarded forward byte copy. Match the complete iCode loop, including
+   its labels, displacements and private load-to-store value. CPY preserves
+   A, B and Y and copies in increasing address order even for overlap. */
+static bool counted_byte_copy (iCode *test)
+{
+  if (cpu6_stack_only || options.nopeep || optimize.codeSize || cpu6_no_loop_strength ||
+      !test->prev || test->prev->op != LABEL || !IC_FALSE (test) || IC_TRUE (test)) return false;
+  iCode *read = test->next;
+  if (!read || read->op != GET_VALUE_AT_ADDRESS || !IS_ITEMP (read->result) ||
+      !IS_CHAR (operandType (read->result)) || OP_SYMBOL (read->result)->addrtaken ||
+      bitVectnBitsOn (OP_DEFS (read->result)) != 1 || bitVectnBitsOn (OP_USES (read->result)) != 1 ||
+      (read->right && (!IS_VALOP (read->right) || operandLitValue (read->right) != 0))) return false;
+  iCode *inc_src = read->next;
+  if (!inc_src || !unit_update (inc_src, '+', read->left)) return false;
+  iCode *write = inc_src->next;
+  if (!POINTER_SET (write) || !isOperandEqual (read->result, write->right) ||
+      (write->left && (!IS_VALOP (write->left) || operandLitValue (write->left) != 0)) ||
+      !byte_copy_pointer (read->left) || !byte_copy_pointer (write->result)) return false;
+  iCode *inc_dst = write->next;
+  if (!inc_dst || !unit_update (inc_dst, '+', write->result)) return false;
+  iCode *dec = inc_dst->next;
+  operand *count = test->left;
+  if (!dec || !IS_ITEMP (count) || !IS_INTEGRAL (operandType (count)) ||
+      !unsigned_op (count) || !unit_update (dec, '-', count)) return false;
+  iCode *back = dec->next;
+  if (!back || back->op != GOTO || back->label != test->prev->label ||
+      !back->next || back->next->op != LABEL || back->next->label != IC_FALSE (test)) return false;
+  char src = word_register (read->left), dst = word_register (write->result), n = word_register (count);
+  if (dst != 'y' || !src || !n || src == dst || src == n || dst == n) return false;
+  for (iCode *ic = read; ic != back->next; ic = ic->next)
+    if (ic->generated) return false;
+
+  emit ("\txfr %c,a\n\tbz L%d\n\tdca\n\txfr %c,b\n\tcpy\n", n, IC_FALSE (test)->key, src);
+  /* Preserve loop-carried C values needed at the exit, including through
+     an enclosing loop. A missing liveness set takes the conservative path. */
+  bitVect *live = back->next->rlive;
+  if (!live || bitVectBitValue (live, read->left->key)) emit ("\tadd %c,%c\n", n, src);
+  if (!live || bitVectBitValue (live, write->result->key)) emit ("\tadd %c,%c\n", n, dst);
+  if (!live || bitVectBitValue (live, count->key)) emit ("\tclr %c\n", n);
+  for (iCode *ic = read; ic != back->next; ic = ic->next) ic->generated = 1;
+  b_cached = NULL;
+  return true;
+}
+
 static void generate (iCode *ic)
 {
   if (ic->generated) return;
@@ -2699,6 +2780,7 @@ static void generate (iCode *ic)
       } else { load (ic->left, 2); emit ("\tivr b,2\n"); }
       store (ic->result); break;
     case IFX: {
+      if (counted_byte_copy (ic)) break;
       unsigned label = local_label++;
       if (IS_FLOAT (operandType (ic->left))) {
         float_truth (ic->left); emit ("\tori b,b\n");
