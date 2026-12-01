@@ -378,7 +378,7 @@ static int stack_offset (symbol *sym)
   if (slot && !slot->parameter) return slot->offset + pushed;
   if (sym->ismyparm) {
     /* Byte parameters occupy the low byte of their big-endian ABI word. */
-    return frame + saved + sym->stack + pushed + (getSize (sym->type) == 1);
+    return frame + saved + sym->stack + pushed + (!IS_STRUCT (sym->type) && getSize (sym->type) == 1);
   }
   return frame + sym->stack + pushed;
 }
@@ -884,7 +884,7 @@ static bool consumed_next (operand *op)
     case '|': case '^': case LEFT_OP: case RIGHT_OP: case UNARYMINUS:
     case '!': case '~': case IFX: case RETURN: case IPUSH:
     case EQ_OP: case NE_OP: case '<': case '>': case LE_OP: case GE_OP:
-    case GET_VALUE_AT_ADDRESS: case JUMPTABLE:
+    case GET_VALUE_AT_ADDRESS: case IPUSH_VALUE_AT_ADDRESS: case JUMPTABLE:
       first = next->left; break;
   }
   return IS_SYMOP (first) && OP_SYMBOL (first) == OP_SYMBOL (op);
@@ -2235,6 +2235,42 @@ static void adjust_frame (int delta, char scratch)
     emit ("\tadd %u,s\n", (unsigned)(uint16_t)delta);
 }
 
+/* The aggregate begins at the low address of its word-rounded ABI slot.
+   Capture the source before moving S; it may itself address the caller's stack. */
+static void push_aggregate (iCode *ic)
+{
+  sym_link *type = operandType (ic->left);
+  if (!ic->parmPush || !IS_PTR (type) || !IS_STRUCT (type->next) || !IS_VALOP (ic->right))
+    unsupported ("indirect aggregate argument");
+  unsigned size = getSize (type->next);
+  unsigned slot_size = (size + 1U) & ~1U;
+  if (!size) return;
+  if (slot_size > 65535) unsupported ("aggregate argument larger than the stack address space");
+  load (ic->left, 2);
+  unsigned displacement = (uint16_t)operandLitValueUll (ic->right);
+  if (displacement) emit ("\tadd %u,b\n", displacement);
+  /* At -O1, direct pushes win through six bytes and for an eight-byte
+     object. The odd tail makes seven bytes cheaper with CPY. */
+  if (size <= 6 || (size == 8 && !optimize.codeSize)) {
+    /* Push the trailing byte separately to avoid reading past an odd-sized object. */
+    if (size & 1) {
+      emit ("\tdcr s,1\n");
+      pointer_access ("ldab", NULL, 'b', size - 1);
+      emit ("\tstab (-s)\n");
+    }
+    for (unsigned end = size & ~1U; end; end -= 2) {
+      pointer_access ("lda", NULL, 'b', end - 2);
+      emit ("\tsta (-s)\n");
+    }
+  } else {
+    adjust_frame (-(int)slot_size, 'a');
+    /* Borrow Y below the outgoing slot. CPY copies A+1 bytes from B to Y. */
+    emit ("\tpush yh,yl\n\tadd s,2,y\n\tlda %u\n\tcpy\n\tpop yh,yl\n", size - 1);
+  }
+  pushed += slot_size;
+  b_cached = NULL;
+}
+
 static void return_frame (void)
 {
   adjust_frame (frame, 'a');
@@ -2676,7 +2712,7 @@ static void generate (iCode *ic)
           !(cpu6_bitint48 && IS_BITINT (currFunc->type->next) && getSize (currFunc->type->next) == 6))
         unsupported ("unsupported scalar return width");
       for (value *arg = FUNC_ARGS (currFunc->type); arg; arg = arg->next)
-        if (!IS_ARRAY (arg->type) && !IS_LONGLONG (arg->type) && getSize (arg->type) > 4 &&
+        if (!IS_AGGREGATE (arg->type) && !IS_LONGLONG (arg->type) && getSize (arg->type) > 4 &&
             !(cpu6_bitint48 && IS_BITINT (arg->type) && getSize (arg->type) == 6))
           unsupported ("unsupported scalar parameter width");
       emit ("%s:\n", symbol_name (OP_SYMBOL (ic->left)));
@@ -2807,7 +2843,7 @@ static void generate (iCode *ic)
       if (!ic->parmPush) unsupported ("non-parameter push");
       if (!IS_LONGLONG (operandType (ic->left)) && getSize (operandType (ic->left)) > (cpu6_bitint48 ? 6 : 4)) unsupported ("unsupported scalar argument width");
       push (ic->left, width (ic->left)); break;
-    case IPUSH_VALUE_AT_ADDRESS: unsupported ("indirect argument push"); break;
+    case IPUSH_VALUE_AT_ADDRESS: push_aggregate (ic); break;
     case CALL: case PCALL:
       if (self_tail_call (ic)) break;
       if (tail_call (ic)) break;

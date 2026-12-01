@@ -3677,7 +3677,20 @@ geniCodeSEParms (ast *parms, int lvl, sym_link *ftype)
   if (parms->type == EX_OP && parms->opval.op == '[' && IS_STRUCT (parms->ftype)) // Do not dereference pointer to struct.
     parms->opval.op = '+';
 
-  parms->opval.oprnd = geniCodeRValue (ast2iCode (parms, lvl + 1), false);
+  if (TARGET_IS_CPU6 && IS_AST_OP (parms) && parms->opval.op == '*' && !parms->right &&
+      IS_STRUCT (parms->ftype))
+    {
+      /* IPUSH_VALUE_AT_ADDRESS needs the address of *p. Dereferencing here
+         would treat the first word of the object as another pointer. */
+      operand *addr = geniCodeRValue (ast2iCode (parms->left, lvl + 1), false);
+      recordPointerCheck (addr, NULL, POINTER_DEREFERENCE);
+      iCode *snapshot = newiCode ('=', NULL, addr);
+      IC_RESULT (snapshot) = newiTempOperand (operandType (addr), 0);
+      ADDTOCHAIN (snapshot);
+      parms->opval.oprnd = IC_RESULT (snapshot);
+    }
+  else
+    parms->opval.oprnd = geniCodeRValue (ast2iCode (parms, lvl + 1), false);
   if (IFFUNC_ISDYNAMICC (ftype)) // Dynamic C passes first param both in register and on stack. Need an iTemp to avoid duplication (and double read of volatile, etc).
     {
       iCode *ic = newiCode ('=', NULL, parms->opval.oprnd);
